@@ -6,7 +6,8 @@
 ## 原理
 
 这些工具本身就把完整会话历史写在磁盘上，本工具只做集中同步、可读化和自动清理，
-不抓终端屏幕，不需要任何系统权限。**没装的工具会自动跳过**，只装其中一个也能正常用。
+不抓终端屏幕，不需要任何系统权限。**没装的工具会自动跳过**，只装其中一个也能正常用；
+也可以用 `--tools` 按名字只备份指定的几个（见「安装」）。
 
 | 工具 | 源 | 备份位置 |
 |---|---|---|
@@ -37,6 +38,15 @@ git clone <本仓库地址> && cd ai-session-backup
 `install.sh` 会在 `~/Library/LaunchAgents/` 生成 plist（路径按 clone 位置自动填写）、
 注册 launchd 任务并立即跑一轮。之后每 15 分钟自动备份，开机自启。
 重复执行 `install.sh` 是安全的（幂等）。
+
+只备份部分工具（可选名字：`claude` / `codex` / `gemini` / `kimi`）：
+
+```sh
+./install.sh --tools claude,kimi     # 重装并换名单即可改选择
+```
+
+手动跑一轮时同样可以加 `--tools claude,kimi`。
+注意：被取消选择的工具，其已有备份会原样保留（不再更新、不再被清理），重新选择后恢复正常。
 
 要求：macOS + 系统自带 `/usr/bin/python3`，无任何第三方依赖。
 
@@ -105,9 +115,9 @@ cd <原工作区目录> && kimi -S <uuid>
 
 1. 一个 `collect_xxx()`：按该工具的会话文件位置 glob，返回 src / dest / cwd
    （cwd 解析不出来就给 `None`，退化为只按时间规则清理）
-2. 一个 `render_xxx()`：把会话内容渲染成可读 Markdown，注册进 `RENDERERS`
+2. 一个 `render_xxx()`：把会话内容渲染成可读 Markdown
 
-然后在 `main()` 里把 `collect_xxx()` 加进 `sources` 即可。欢迎 PR。
+然后在 `COLLECTORS` 和 `RENDERERS` 里各注册一行即可（`--tools` 的可选名字自动包含新工具）。欢迎 PR。
 
 ## 文件说明
 

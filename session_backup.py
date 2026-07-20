@@ -336,6 +336,7 @@ def render_gemini(src):
     return chunks
 
 
+COLLECTORS = {"claude": collect_claude, "codex": collect_codex, "gemini": collect_gemini, "kimi": collect_kimi}
 RENDERERS = {"claude": render_claude, "codex": render_codex, "gemini": render_gemini, "kimi": render_kimi}
 
 
@@ -454,12 +455,15 @@ def cleanup_stale_sources(sources, state, stale_days, dry_run):
     return kept, removed
 
 
-def cleanup_orphans(state, seen_srcs, dry_run):
-    """Backups whose source file no longer exists at the origin."""
+def cleanup_orphans(state, seen_srcs, enabled_tools, dry_run):
+    """Backups whose source file no longer exists at the origin.
+    Backups of tools not in `enabled_tools` are left untouched."""
     removed = 0
     for src in list(state):
+        meta = state[src]
+        if meta.get("tool") not in enabled_tools:
+            continue
         if src not in seen_srcs:
-            meta = state[src]
             removed += _remove_backup(state, src, meta.get("dest"), "source file gone", dry_run)
     return removed
 
@@ -485,14 +489,29 @@ def main():
     ap.add_argument("--stale-days", type=float, default=7.0,
                     help="delete backups whose source has not been updated for this many days (default 7)")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--tools", default=None,
+                    help="comma-separated tools to back up, from: {} (default: all)".format(
+                        ",".join(COLLECTORS)))
     args = ap.parse_args()
+
+    if args.tools:
+        tools = [t.strip() for t in args.tools.split(",") if t.strip()]
+        unknown = [t for t in tools if t not in COLLECTORS]
+        if unknown:
+            ap.error("unknown tool(s): {} (choose from {})".format(
+                ",".join(unknown), ",".join(COLLECTORS)))
+    else:
+        tools = list(COLLECTORS)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     state = _load_state()
 
-    sources = collect_claude() + collect_codex() + collect_gemini() + collect_kimi()
+    sources = []
+    for name in COLLECTORS:
+        if name in tools:
+            sources.extend(COLLECTORS[name]())
     kept, removed = cleanup_stale_sources(sources, state, args.stale_days, args.dry_run)
-    removed += cleanup_orphans(state, {s["src"] for s in sources}, args.dry_run)
+    removed += cleanup_orphans(state, {s["src"] for s in sources}, set(tools), args.dry_run)
     synced, skipped = sync(kept, state, args.verbose)
     if not args.dry_run:
         prune_empty_dirs()
