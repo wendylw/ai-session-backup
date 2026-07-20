@@ -1,17 +1,18 @@
 # ai-session-backup
 
-每 15 分钟备份本机 **Claude Code / Codex / Kimi Code** 三个 CLI 的会话输入输出历史，
-每个会话一个文件（原始 `jsonl` + 可读 `.md`），用于 Warp / VSCode 崩溃后找回各窗口的对话记录。
+每 15 分钟备份本机 AI CLI 的会话输入输出历史（当前支持 **Claude Code / Codex / Gemini CLI / Kimi Code**），
+每个会话一份备份（原始记录 + 可读 `.md`），用于 Warp / VSCode 崩溃后找回各窗口的对话记录。
 
 ## 原理
 
-三个工具本身就把完整会话历史写在磁盘上，本工具只做集中同步、可读化和自动清理，
-不抓终端屏幕，不需要任何系统权限。
+这些工具本身就把完整会话历史写在磁盘上，本工具只做集中同步、可读化和自动清理，
+不抓终端屏幕，不需要任何系统权限。**没装的工具会自动跳过**，只装其中一个也能正常用。
 
 | 工具 | 源 | 备份位置 |
 |---|---|---|
 | Claude Code | `~/.claude/projects/**/*.jsonl` | `data/claude/<项目>/<会话>.jsonl` + `.md` |
 | Codex | `~/.codex/sessions/**/rollout-*.jsonl` | `data/codex/<rollout>.jsonl` + `.md` |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | `data/gemini/<项目>/<session>.json` + `.md` |
 | Kimi Code | `~/.kimi-code/sessions/*/session_*/agents/*/wire.jsonl` | `data/kimi/<工作区>/<会话>__<agent>.jsonl` + `.md` |
 
 ## 清理规则（每轮同步后执行）
@@ -24,38 +25,39 @@
 有意**不**检测「窗口关闭」：崩溃时窗口也会关闭，这时删除备份就失去了崩溃保护的意义。
 7 天无更新的会话会被自动清掉，备份目录不会无限增长。
 
-## 安装（launchd 定时任务）
+也就是说，本工具是「近期会话的崩溃保险」，不是长期归档：停止更新超过 7 天的会话不会有备份。
+
+## 安装（macOS launchd 定时任务）
 
 ```sh
-mkdir -p ~/toolworkspcac/ai-session-backup/logs
-cp ~/toolworkspcac/ai-session-backup/com.wendylin.session-backup.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wendylin.session-backup.plist
-# 立即触发一次验证：
-launchctl kickstart gui/$(id -u)/com.wendylin.session-backup
+git clone <本仓库地址> && cd ai-session-backup
+./install.sh
 ```
 
-若 `bootstrap` 报错（旧系统），改用 `launchctl load -w <plist>`。
+`install.sh` 会在 `~/Library/LaunchAgents/` 生成 plist（路径按 clone 位置自动填写）、
+注册 launchd 任务并立即跑一轮。之后每 15 分钟自动备份，开机自启。
+重复执行 `install.sh` 是安全的（幂等）。
+
+要求：macOS + 系统自带 `/usr/bin/python3`，无任何第三方依赖。
 
 ## 卸载
 
 ```sh
-launchctl bootout gui/$(id -u)/com.wendylin.session-backup
-rm ~/Library/LaunchAgents/com.wendylin.session-backup.plist
+./uninstall.sh     # 只移除定时任务，data/ 和 logs/ 保留
 ```
 
 ## 历史丢失后怎么恢复
 
-先判断是否真的需要动备份：Warp / VSCode 崩溃**不会**丢源文件，三个工具自己就能续聊
-（`claude -c` / `codex resume` / `kimi -c`，在原项目目录下执行）。只有源文件本身没了
-（误删、工具自动清理、磁盘问题）才需要下面的恢复。
+先判断是否真的需要动备份：Warp / VSCode 崩溃**不会**丢源文件，这些工具自己就能续聊
+（`claude -c` / `codex resume` / `gemini --resume` / `kimi -c`，在原项目目录下执行）。
+只有源文件本身没了（误删、工具自动清理、磁盘问题）才需要下面的恢复。
 
 ### A. 只想找回内容（最常用，百分百可靠）
 
-打开 `data/` 下对应会话的 `.md`（可读版）或 `.jsonl`（完整原始版）即可。
+打开 `data/` 下对应会话的 `.md`（可读版）或原始文件（完整版）即可。
 更快的做法：直接在新会话里让 AI 读备份文件，比如说——
 
-> 读一下 `~/toolworkspcac/ai-session-backup/data/kimi/wd_xxx/session_xxx__main.md`，
-> 这是我们之前的对话记录，接着做。
+> 读一下 `<本仓库目录>/data/kimi/wd_xxx/session_xxx__main.md`，这是我们之前的对话记录，接着做。
 
 ### B. 想让工具原生 resume 那个会话
 
@@ -69,6 +71,10 @@ cd <原项目目录> && claude -r <uuid>
 # Codex（日期子目录从文件名取：rollout-2026-07-20T... → 2026/07/20/）
 cp data/codex/rollout-XXX.jsonl ~/.codex/sessions/YYYY/MM/DD/
 codex resume        # 或 codex resume --last
+
+# Gemini CLI（备份目录名即项目 slug）
+cp data/gemini/<slug>/session-XXX.json ~/.gemini/tmp/<slug>/chats/
+cd <原项目目录> && gemini --resume     # 或 gemini --resume latest
 
 # Kimi Code（__main.jsonl → wire.jsonl，__state.json → state.json）
 mkdir -p ~/.kimi-code/sessions/<wd>/session_<uuid>/agents/main
@@ -93,10 +99,20 @@ cd <原工作区目录> && kimi -S <uuid>
 
 日志：`logs/backup.log`；增量同步状态：`data/state.json`。
 
+## 支持新的 AI 工具
+
+每加一个工具只需两处小改动（各约 20 行，都在 `session_backup.py`）：
+
+1. 一个 `collect_xxx()`：按该工具的会话文件位置 glob，返回 src / dest / cwd
+   （cwd 解析不出来就给 `None`，退化为只按时间规则清理）
+2. 一个 `render_xxx()`：把会话内容渲染成可读 Markdown，注册进 `RENDERERS`
+
+然后在 `main()` 里把 `collect_xxx()` 加进 `sources` 即可。欢迎 PR。
+
 ## 文件说明
 
 - `session_backup.py` — 全部逻辑，仅依赖 Python 3 标准库（系统 `/usr/bin/python3` 即可）
-- `session-backup` — launchd 启动入口（shell 包装），让「登录项与扩展」里显示为 `session-backup` 而不是 `python3`
-- `com.wendylin.session-backup.plist` — launchd 配置模板（`StartInterval=900`，`RunAtLoad=true`）
-- `data/` — 备份输出（运行时生成）
-- `logs/` — launchd 输出日志（运行时生成）
+- `ai-session-backup` — launchd 启动入口（shell 包装，自定位所在目录），让「登录项与扩展」里显示为 `ai-session-backup` 而不是 `python3`
+- `install.sh` / `uninstall.sh` — 安装 / 移除 launchd 定时任务（每 15 分钟，`RunAtLoad`）
+- `data/` — 备份输出（运行时生成，已 gitignore，含私人对话内容，不要提交）
+- `logs/` — launchd 输出日志（运行时生成，已 gitignore）

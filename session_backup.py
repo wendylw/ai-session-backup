@@ -2,7 +2,7 @@
 """session-backup: back up local CLI coding-agent session histories.
 
 Each run (intended: every 15 min via launchd):
-  1. collect session files written by Claude Code, Codex CLI and Kimi Code
+  1. collect session files written by Claude Code, Codex CLI, Gemini CLI and Kimi Code
   2. copy changed ones to data/<tool>/... and render a readable Markdown next to each
   3. delete backups whose source is stale (> N days without update), whose source
      file disappeared, or whose session working directory (worktree/project) no
@@ -28,6 +28,8 @@ CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CODEX_SESSIONS = HOME / ".codex" / "sessions"
 KIMI_SESSIONS = HOME / ".kimi-code" / "sessions"
 KIMI_WORKSPACES = HOME / ".kimi-code" / "workspaces.json"
+GEMINI_TMP = HOME / ".gemini" / "tmp"
+GEMINI_PROJECTS = HOME / ".gemini" / "projects.json"
 
 MAX_HEAD_LINES = 30   # lines to scan when looking for a session's cwd
 SUMMARY_LEN = 120     # truncation length for one-line tool summaries in Markdown
@@ -113,6 +115,31 @@ def collect_codex():
             "src": str(src),
             "dest": str(DATA_DIR / "codex" / src.name),
             "cwd": _codex_cwd(src),
+        })
+    return out
+
+
+def _gemini_cwd_map():
+    """~/.gemini/projects.json maps project path -> slug; invert it."""
+    try:
+        projects = json.loads(GEMINI_PROJECTS.read_text(encoding="utf-8")).get("projects", {})
+        return {slug: path for path, slug in projects.items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def collect_gemini():
+    out = []
+    if not GEMINI_TMP.is_dir():
+        return out
+    by_slug = _gemini_cwd_map()
+    for src in sorted(GEMINI_TMP.glob("*/chats/session-*.json")):
+        slug = src.relative_to(GEMINI_TMP).parts[0]
+        out.append({
+            "tool": "gemini",
+            "src": str(src),
+            "dest": str(DATA_DIR / "gemini" / slug / src.name),
+            "cwd": by_slug.get(slug),
         })
     return out
 
@@ -274,7 +301,42 @@ def render_kimi(src):
     return chunks
 
 
-RENDERERS = {"claude": render_claude, "codex": render_codex, "kimi": render_kimi}
+def _gemini_text(content):
+    """Gemini message content: string or list of {"text": ...} blocks (no "type" key)."""
+    if isinstance(content, str):
+        return content
+    texts = []
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and isinstance(b.get("text"), str):
+                texts.append(b["text"])
+    return "\n\n".join(t for t in texts if t.strip())
+
+
+def render_gemini(src):
+    """Gemini session files are one pretty-printed JSON object with a messages array."""
+    try:
+        obj = json.loads(Path(src).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return []
+    chunks = []
+    for m in obj.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        t = m.get("type")
+        if t in ("user", "gemini"):
+            body = _gemini_text(m.get("content"))
+            if body:
+                chunks.append("## {}\n\n{}".format("User" if t == "user" else "Assistant", body))
+        elif t == "error":
+            c = m.get("content")
+            s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+            chunks.append("> error: `{}`".format(_short(s)))
+        # info/warning notices are noise; the raw .json keeps everything
+    return chunks
+
+
+RENDERERS = {"claude": render_claude, "codex": render_codex, "gemini": render_gemini, "kimi": render_kimi}
 
 
 def render_markdown(tool, src, md_path):
@@ -285,7 +347,7 @@ def render_markdown(tool, src, md_path):
         "- source: `{}`".format(src),
         "- rendered: {}".format(time.strftime("%Y-%m-%d %H:%M:%S")),
         "",
-        "> 原始完整记录见同名 .jsonl；本文件仅为可读摘要（工具调用截断为一行）。",
+        "> 原始完整记录见同名原始文件；本文件仅为可读摘要（工具调用截断为一行）。",
         "",
     ]
     body = "\n\n".join(header + chunks) + "\n"
@@ -294,8 +356,11 @@ def render_markdown(tool, src, md_path):
 
 # ------------------------------------------------------------------ sync
 
-def _md_path(jsonl_path):
-    return jsonl_path[:-len(".jsonl")] + ".md" if jsonl_path.endswith(".jsonl") else jsonl_path + ".md"
+def _md_path(path):
+    for ext in (".jsonl", ".json"):
+        if path.endswith(ext):
+            return path[:-len(ext)] + ".md"
+    return path + ".md"
 
 
 def _load_state():
@@ -425,7 +490,7 @@ def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     state = _load_state()
 
-    sources = collect_claude() + collect_codex() + collect_kimi()
+    sources = collect_claude() + collect_codex() + collect_gemini() + collect_kimi()
     kept, removed = cleanup_stale_sources(sources, state, args.stale_days, args.dry_run)
     removed += cleanup_orphans(state, {s["src"] for s in sources}, args.dry_run)
     synced, skipped = sync(kept, state, args.verbose)
