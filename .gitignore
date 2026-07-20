@@ -1,0 +1,6 @@
+# 备份数据和运行日志：私人对话记录，绝不提交
+data/
+logs/
+
+.DS_Store
+__pycache__/

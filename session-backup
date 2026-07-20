@@ -1,0 +1,4 @@
+#!/bin/sh
+# session-backup launcher — gives the launchd job a recognizable name
+# ("session-backup" instead of "python3") in System Settings > Login Items.
+exec /usr/bin/python3 /Users/wendylin/toolworkspcac/ai-session-backup/session_backup.py "$@"
