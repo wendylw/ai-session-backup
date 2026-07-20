@@ -2,5 +2,8 @@
 data/
 logs/
 
+# 打包产物
+ai-session-backup.zip
+
 .DS_Store
 __pycache__/

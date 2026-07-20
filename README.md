@@ -35,6 +35,9 @@ git clone <本仓库地址> && cd ai-session-backup
 ./install.sh
 ```
 
+没有 git、拿到的是别人发的 `ai-session-backup.zip`：解压后进入目录执行 `./install.sh`，效果相同。
+（维护者在本仓库目录跑 `./package.sh` 可重新生成 zip，不含 `data/` 和 `logs/`。）
+
 `install.sh` 会在 `~/Library/LaunchAgents/` 生成 plist（路径按 clone 位置自动填写）、
 注册 launchd 任务并立即跑一轮。之后每 15 分钟自动备份，开机自启。
 重复执行 `install.sh` 是安全的（幂等）。
