@@ -112,6 +112,13 @@ cd <原工作区目录> && kimi -S <uuid>
 
 日志：`logs/backup.log`；增量同步状态：`data/state.json`。
 
+## DeepSeek / GLM / 其他模型呢？
+
+本工具备份的对象是 **CLI 工具**写在磁盘上的会话文件，不是模型。
+DeepSeek、GLM 这类模型通常是通过 API 接进 Claude Code / Codex 里用的
+（智谱官方 GLM Coding Plan 就是这么设计的），会话照样落在宿主工具的目录下，
+已经在备份范围内，无需任何额外配置。
+
 ## 支持新的 AI 工具
 
 每加一个工具只需两处小改动（各约 20 行，都在 `session_backup.py`）：
