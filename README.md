@@ -73,35 +73,34 @@ git clone <本仓库地址> && cd ai-session-backup
 
 > 读一下 `<本仓库目录>/data/kimi/wd_xxx/session_xxx__main.md`，这是我们之前的对话记录，接着做。
 
-### B. 想让工具原生 resume 那个会话
-
-把备份文件拷回原位置，再用工具的 resume 命令：
+### B. 想让工具原生 resume 那个会话（一条命令）
 
 ```sh
-# Claude Code（目录结构和 ~/.claude/projects/ 一致）
-cp data/claude/<slug>/<uuid>.jsonl ~/.claude/projects/<slug>/
-cd <原项目目录> && claude -r <uuid>
-
-# Codex（日期子目录从文件名取：rollout-2026-07-20T... → 2026/07/20/）
-cp data/codex/rollout-XXX.jsonl ~/.codex/sessions/YYYY/MM/DD/
-codex resume        # 或 codex resume --last
-
-# Gemini CLI（备份目录名即项目 slug）
-cp data/gemini/<slug>/session-XXX.json ~/.gemini/tmp/<slug>/chats/
-cd <原项目目录> && gemini --resume     # 或 gemini --resume latest
-
-# Kimi Code（__main.jsonl → wire.jsonl，__state.json → state.json）
-mkdir -p ~/.kimi-code/sessions/<wd>/session_<uuid>/agents/main
-cp data/kimi/<wd>/session_<uuid>__main.jsonl  ~/.kimi-code/sessions/<wd>/session_<uuid>/agents/main/wire.jsonl
-cp data/kimi/<wd>/session_<uuid>__state.json  ~/.kimi-code/sessions/<wd>/session_<uuid>/state.json
-cd <原工作区目录> && kimi -S <uuid>
+/usr/bin/python3 session_backup.py --restore data/kimi/wd_xxx/session_xxx__main.md
 ```
+
+`--restore` 自动完成「拷回原位置」：
+
+- 参数可以是备份路径（绝对、相对仓库、相对 `data/` 都行；给 `.md` 会自动找原始文件），
+  也可以只是会话 id 的一段（如 `--restore a42f64ac`；唯一匹配即可，多个匹配会列出来让你缩小范围）
+- 一次拷回该会话的**全部**相关文件（kimi 的 wire + state + 各 agent、claude 的 subagents 目录等）
+- 源位置已存在文件时**不会覆盖**（说明会话还在，直接 resume 即可）
+- 完成后打印 resume 命令（含项目目录），照抄执行即可，例如
+  `cd "/Users/xxx/proj" && kimi -S a42f64ac-...`
+
+各工具的原位置映射（`--restore` 就是按这个反推的）：
+
+| 工具 | 备份 → 原位置 |
+|---|---|
+| Claude Code | `data/claude/` 内路径镜像 `~/.claude/projects/` |
+| Codex | `rollout-YYYY-MM-DDT...` → `~/.codex/sessions/YYYY/MM/DD/` |
+| Gemini CLI | `data/gemini/<slug>/` → `~/.gemini/tmp/<slug>/chats/` |
+| Kimi Code | `session_X__<agent>.jsonl` → `~/.kimi-code/sessions/<wd>/session_X/agents/<agent>/wire.jsonl`；`__state.json` → `session_X/state.json` |
 
 注意：
 
 - 备份在会话停止更新 **7 天后会被自动清理**，要恢复得在这之前
-- B 方式依赖各工具的内部格式，若 resume 失败就退回 A 方式——内容永远在
-- 较早的 kimi 备份可能没有 `__state.json`（此文件是后加的），只有 wire 也能试 resume
+- 恢复依赖各工具的内部格式，若 resume 失败就退回 A 方式——内容永远在
 
 ## 配置（可选）
 

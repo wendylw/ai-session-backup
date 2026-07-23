@@ -537,6 +537,143 @@ def search_backups(query):
     return 0
 
 
+# ---------------------------------------------------------------- restore
+
+def _session_key(tool, rest):
+    """Identify the session a backup file belongs to (for substring-match dedup)."""
+    if tool == "claude":
+        return (tool, rest[0], rest[1].partition(".")[0]) if len(rest) > 1 else (tool, rest[0])
+    if tool == "kimi":
+        return (tool, rest[0], rest[-1].partition("__")[0])
+    return (tool, rest[-1])
+
+
+def _restore_origin(tool, rest, name):
+    """Map one backup file back to its origin path (inverse of the collect_* dest naming)."""
+    if tool == "claude":
+        return CLAUDE_PROJECTS.joinpath(*rest)
+    if tool == "codex":
+        try:
+            y, m, d = name[len("rollout-"):].split("T", 1)[0].split("-")
+        except ValueError:
+            return None
+        return CODEX_SESSIONS / y / m / d / name
+    if tool == "gemini":
+        return GEMINI_TMP / rest[0] / "chats" / name
+    if tool == "kimi":
+        session_dir, sep, agent_ext = name.partition("__")
+        if not sep:
+            return None
+        if agent_ext == "state.json":
+            return KIMI_SESSIONS / rest[0] / session_dir / "state.json"
+        if agent_ext.endswith(".jsonl"):
+            return KIMI_SESSIONS / rest[0] / session_dir / "agents" / agent_ext[:-len(".jsonl")] / "wire.jsonl"
+    return None
+
+
+def _restore_group(picked, tool):
+    """All backup files belonging to the same session as `picked`."""
+    if tool == "kimi":
+        prefix = picked.name.partition("__")[0] + "__"
+        return [f for f in sorted(picked.parent.glob(prefix + "*"))
+                if f.suffix in (".jsonl", ".json")]
+    if tool == "claude":
+        rest = picked.relative_to(DATA_DIR / "claude").parts
+        if len(rest) > 2:  # picked inside a <slug>/<uuid>/ dir (e.g. a subagent file)
+            session_dir = picked.parents[len(rest) - 3]
+            main = session_dir.parent / (session_dir.name + ".jsonl")
+            group = [main] if main.is_file() else []
+            return group + sorted(f for f in session_dir.rglob("*.jsonl") if f.is_file())
+        group = [picked]
+        if picked.name.endswith(".jsonl"):
+            sub = picked.parent / picked.name[:-len(".jsonl")]
+            if sub.is_dir():
+                group += sorted(f for f in sub.rglob("*.jsonl") if f.is_file())
+        return group
+    return [picked]
+
+
+def _resume_hint(tool, name, cwd):
+    cd = 'cd "{}" && '.format(cwd) if cwd else ""
+    if tool == "claude" and name.endswith(".jsonl"):
+        return cd + "claude -r " + name[:-len(".jsonl")]
+    if tool == "codex":
+        stem = name[:-len(".jsonl")] if name.endswith(".jsonl") else name
+        parts = stem.rsplit("-", 5)
+        return cd + "codex resume " + ("-".join(parts[1:]) if len(parts) == 6 else "")
+    if tool == "gemini":
+        return cd + "gemini --resume"
+    if tool == "kimi":
+        sid = name.partition("__")[0]
+        if sid.startswith("session_"):
+            sid = sid[len("session_"):]
+        return cd + "kimi -S " + sid
+    return "?"
+
+
+def restore_backup(target, state):
+    """Copy a session's backup files back to their origins; print the resume command."""
+    if not DATA_DIR.is_dir():
+        print("no backups yet (data/ does not exist)")
+        return 1
+    cand = Path(target).expanduser()
+    if not cand.is_file():
+        alt = DATA_DIR / target
+        cand = alt if alt.is_file() else None
+    if cand is not None and cand.suffix == ".md":
+        stem = cand.with_suffix("")
+        cand = next((stem.with_suffix(e) for e in (".jsonl", ".json")
+                     if stem.with_suffix(e).is_file()), cand)
+    if cand is None:
+        matches = {}
+        for p in DATA_DIR.rglob("*"):
+            if not p.is_file() or p.suffix == ".md":
+                continue
+            rel = p.relative_to(DATA_DIR)
+            if target in str(rel):
+                matches.setdefault(_session_key(rel.parts[0], rel.parts[1:]), p)
+        if not matches:
+            print("no backup matching {!r}".format(target))
+            return 1
+        if len(matches) > 1:
+            print("multiple sessions match, be more specific:")
+            for _key, p in sorted(matches.items())[:20]:
+                print("  {}".format(p.relative_to(DATA_DIR)))
+            return 1
+        cand = next(iter(matches.values()))
+    cand = cand.resolve()
+    try:
+        rel = cand.relative_to(DATA_DIR)
+    except ValueError:
+        print("not a backup under {}: {}".format(DATA_DIR, cand))
+        return 1
+    tool = rel.parts[0]
+    restored = kept = 0
+    for f in _restore_group(cand, tool):
+        frel = f.relative_to(DATA_DIR)
+        origin = _restore_origin(tool, frel.parts[1:], frel.name)
+        if origin is None:
+            print("skip {}: cannot derive origin".format(frel))
+            continue
+        if origin.exists():
+            print("keep existing origin: {}".format(origin))
+            kept += 1
+            continue
+        origin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, origin)
+        print("restored: {}".format(origin))
+        restored += 1
+    cwd = next((m.get("cwd") for m in state.values() if m.get("dest") == str(cand)), None)
+    print()
+    if restored:
+        print("restored {} file(s){}. resume with:".format(
+            restored, ", kept {} existing".format(kept) if kept else ""))
+    else:
+        print("nothing to restore (origins already exist). resume with:")
+    print("  " + _resume_hint(tool, cand.name, cwd))
+    return 0
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -553,6 +690,10 @@ def main():
                          "(default: all, or tools in config.json)".format(",".join(COLLECTORS)))
     ap.add_argument("--search", metavar="KEYWORD", default=None,
                     help="search all .md backups for KEYWORD (case-insensitive) and exit")
+    ap.add_argument("--restore", metavar="TARGET", default=None,
+                    help="copy a backed-up session back to its origin for native resume, then "
+                         "print the resume command. TARGET: backup path (the .md works too), "
+                         "or a unique substring of it")
     ap.add_argument("--list-tools", action="store_true",
                     help="print supported tool names and exit")
     args = ap.parse_args()
@@ -577,6 +718,8 @@ def main():
 
     if args.search is not None:
         raise SystemExit(search_backups(args.search))
+    if args.restore is not None:
+        raise SystemExit(restore_backup(args.restore, _load_state()))
 
     stale_days = args.stale_days if args.stale_days is not None else config.get("stale_days")
     if stale_days is None:

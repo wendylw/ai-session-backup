@@ -21,6 +21,7 @@ macOS 小工具：每 15 分钟（launchd）把本机 AI CLI（Claude Code / Cod
 
 - 跑一轮：`/usr/bin/python3 session_backup.py --verbose`（`--dry-run` 只打印会删什么，同步照常）
 - 搜索备份：`--search "关键词"`；列出工具名：`--list-tools`
+- 恢复会话：`--restore <备份路径或 id 片段>`（拷回原位置，已存在不覆盖，打印 resume 命令）
 - 安装 / 重装：`./install.sh`；打包：`./package.sh`
 - 改代码后验证：先 `--verbose` 跑一轮看 `done:` 行正常，再针对改动点用真实数据专项验证
 
