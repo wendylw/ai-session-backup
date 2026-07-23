@@ -126,6 +126,7 @@ git clone <本仓库地址> && cd ai-session-backup
 /usr/bin/python3 session_backup.py --stale-days 0 --dry-run   # 验证「无更新」规则：应列出全部
 /usr/bin/python3 session_backup.py --search "关键词"  # 全文搜索所有 .md 备份（不分大小写）
 /usr/bin/python3 session_backup.py --list-tools       # 列出支持的工具名
+/usr/bin/python3 session_backup.py --restore <目标>   # 把某个会话的备份拷回原位置，打印 resume 命令
 ```
 
 日志：`logs/backup.log`（超过 1MB 自动截断，保留最新部分）；增量同步状态：`data/state.json`。
