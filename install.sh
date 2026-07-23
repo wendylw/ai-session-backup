@@ -3,7 +3,8 @@
 # running every 15 minutes. Safe to re-run (idempotent).
 #
 # Usage: ./install.sh [--tools claude,codex,gemini,kimi]
-#   --tools   back up only these tools (default: all supported tools)
+#   --tools   back up only these tools; saved to config.json (delete that file
+#             or reinstall with the full list to go back to all tools)
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,13 +19,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-mkdir -p "$DIR/logs" "$HOME/Library/LaunchAgents"
-
-TOOL_ARGS=""
 if [ -n "$TOOLS" ]; then
-    TOOL_ARGS="        <string>--tools</string>
-        <string>$TOOLS</string>"
+    TOOLS="$(printf '%s' "$TOOLS" | tr -d ' ')"
+    VALID="$(/usr/bin/python3 "$DIR/session_backup.py" --list-tools)"
+    OLD_IFS=$IFS; IFS=','
+    for t in $TOOLS; do
+        case ",$VALID," in
+            *",$t,"*) ;;
+            *) IFS=$OLD_IFS; echo "unknown tool: $t (choose from $VALID)" >&2; exit 1 ;;
+        esac
+    done
+    IFS=$OLD_IFS
+    TOOLS_JSON="$(printf '%s' "$TOOLS" | awk -F, '{for(i=1;i<=NF;i++) printf "%s\"%s\"", (i>1?", ":""), $i}')"
+    printf '{\n  "tools": [%s]\n}\n' "$TOOLS_JSON" > "$DIR/config.json"
+    echo "wrote $DIR/config.json (tools: $TOOLS)"
 fi
+
+mkdir -p "$DIR/logs" "$HOME/Library/LaunchAgents"
 
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,7 +47,6 @@ cat > "$PLIST" <<EOF
     <key>ProgramArguments</key>
     <array>
         <string>$DIR/ai-session-backup</string>
-$TOOL_ARGS
     </array>
     <key>StartInterval</key>
     <integer>900</integer>
@@ -54,9 +64,5 @@ launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 launchctl kickstart "gui/$(id -u)/$LABEL"
 
-if [ -n "$TOOLS" ]; then
-    echo "installed: $LABEL runs every 15 min (tools: $TOOLS)"
-else
-    echo "installed: $LABEL runs every 15 min (all supported tools)"
-fi
+echo "installed: $LABEL runs every 15 min"
 echo "log: $DIR/logs/backup.log"

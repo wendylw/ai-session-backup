@@ -2,7 +2,8 @@
 data/
 logs/
 
-# 打包产物
+# 本机配置和打包产物
+config.json
 ai-session-backup.zip
 
 .DS_Store

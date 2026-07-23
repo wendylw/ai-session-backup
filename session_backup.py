@@ -23,6 +23,11 @@ HOME = Path.home()
 TOOL_DIR = Path(__file__).resolve().parent
 DATA_DIR = TOOL_DIR / "data"
 STATE_PATH = DATA_DIR / "state.json"
+CONFIG_PATH = TOOL_DIR / "config.json"
+LOG_PATH = TOOL_DIR / "logs" / "backup.log"
+
+LOG_MAX_BYTES = 1024 * 1024   # rotate backup.log once it grows beyond this
+LOG_KEEP_BYTES = 256 * 1024   # ...keeping only its newest tail
 
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CODEX_SESSIONS = HOME / ".codex" / "sessions"
@@ -37,6 +42,20 @@ SUMMARY_LEN = 120     # truncation length for one-line tool summaries in Markdow
 
 def log(msg):
     print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
+
+
+def rotate_log():
+    """Keep backup.log bounded: once over LOG_MAX_BYTES, keep only its newest tail."""
+    try:
+        if LOG_PATH.stat().st_size <= LOG_MAX_BYTES:
+            return
+        with open(LOG_PATH, "rb") as f:
+            f.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+            tail = f.read()
+        with open(LOG_PATH, "wb") as f:
+            f.write(b"[... older log truncated ...]\n" + tail)
+    except OSError:
+        pass
 
 
 def _short(s, n=SUMMARY_LEN):
@@ -374,6 +393,17 @@ def _load_state():
     return {}
 
 
+def _load_config():
+    """Optional config.json next to the script: {"tools": [...] or "a,b", "stale_days": N}."""
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            return cfg
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def sync(sources, state, verbose):
     synced = skipped = 0
     for s in sources:
@@ -479,6 +509,34 @@ def prune_empty_dirs():
                 os.rmdir(root)
 
 
+def search_backups(query):
+    """Case-insensitive substring search over all rendered .md backups."""
+    if not DATA_DIR.is_dir():
+        print("no backups yet (data/ does not exist)")
+        return 1
+    needle = query.lower()
+    matched_files = 0
+    for md in sorted(DATA_DIR.rglob("*.md")):
+        try:
+            lines = md.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        hits = [(n, l) for n, l in enumerate(lines, 1) if needle in l.lower()]
+        if not hits:
+            continue
+        matched_files += 1
+        print(md.relative_to(DATA_DIR))
+        for n, l in hits[:5]:
+            print("  {}: {}".format(n, _short(l.strip(), 200)))
+        if len(hits) > 5:
+            print("  ... {} more".format(len(hits) - 5))
+    if not matched_files:
+        print("no matches for {!r}".format(query))
+        return 1
+    print("-- {} file(s) matched".format(matched_files))
+    return 0
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -486,23 +544,49 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true",
                     help="sync as usual, but only print what cleanup would delete")
-    ap.add_argument("--stale-days", type=float, default=7.0,
-                    help="delete backups whose source has not been updated for this many days (default 7)")
+    ap.add_argument("--stale-days", type=float, default=None,
+                    help="delete backups whose source has not been updated for this many days "
+                         "(default: 7, or stale_days in config.json)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--tools", default=None,
-                    help="comma-separated tools to back up, from: {} (default: all)".format(
-                        ",".join(COLLECTORS)))
+                    help="comma-separated tools to back up, from: {} "
+                         "(default: all, or tools in config.json)".format(",".join(COLLECTORS)))
+    ap.add_argument("--search", metavar="KEYWORD", default=None,
+                    help="search all .md backups for KEYWORD (case-insensitive) and exit")
+    ap.add_argument("--list-tools", action="store_true",
+                    help="print supported tool names and exit")
     args = ap.parse_args()
 
-    if args.tools:
-        tools = [t.strip() for t in args.tools.split(",") if t.strip()]
+    if args.list_tools:
+        print(",".join(COLLECTORS))
+        return
+
+    # precedence: CLI flags > config.json > built-in defaults
+    config = _load_config()
+    tools_arg = args.tools if args.tools is not None else config.get("tools")
+    if isinstance(tools_arg, str):
+        tools_arg = tools_arg.split(",")
+    if tools_arg is None:
+        tools = list(COLLECTORS)
+    else:
+        tools = [str(t).strip() for t in tools_arg if str(t).strip()]
         unknown = [t for t in tools if t not in COLLECTORS]
         if unknown:
             ap.error("unknown tool(s): {} (choose from {})".format(
                 ",".join(unknown), ",".join(COLLECTORS)))
-    else:
-        tools = list(COLLECTORS)
 
+    if args.search is not None:
+        raise SystemExit(search_backups(args.search))
+
+    stale_days = args.stale_days if args.stale_days is not None else config.get("stale_days")
+    if stale_days is None:
+        stale_days = 7.0
+    try:
+        stale_days = float(stale_days)
+    except (TypeError, ValueError):
+        ap.error("invalid stale_days: {!r}".format(stale_days))
+
+    rotate_log()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     state = _load_state()
 
@@ -510,7 +594,7 @@ def main():
     for name in COLLECTORS:
         if name in tools:
             sources.extend(COLLECTORS[name]())
-    kept, removed = cleanup_stale_sources(sources, state, args.stale_days, args.dry_run)
+    kept, removed = cleanup_stale_sources(sources, state, stale_days, args.dry_run)
     removed += cleanup_orphans(state, {s["src"] for s in sources}, set(tools), args.dry_run)
     synced, skipped = sync(kept, state, args.verbose)
     if not args.dry_run:
@@ -523,4 +607,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:
+        os._exit(0)  # stdout closed by a downstream pipe (e.g. `| head`); not an error

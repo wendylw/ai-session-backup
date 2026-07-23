@@ -42,12 +42,13 @@ git clone <本仓库地址> && cd ai-session-backup
 注册 launchd 任务并立即跑一轮。之后每 15 分钟自动备份，开机自启。
 重复执行 `install.sh` 是安全的（幂等）。
 
-只备份部分工具（可选名字：`claude` / `codex` / `gemini` / `kimi`）：
+只备份部分工具（可选名字：`claude` / `codex` / `gemini` / `kimi`，可用 `--list-tools` 查看）：
 
 ```sh
-./install.sh --tools claude,kimi     # 重装并换名单即可改选择
+./install.sh --tools claude,kimi
 ```
 
+这本质是把名单写进 `config.json`（见「配置」），之后直接改那个文件即可，不用重装。
 手动跑一轮时同样可以加 `--tools claude,kimi`。
 注意：被取消选择的工具，其已有备份会原样保留（不再更新、不再被清理），重新选择后恢复正常。
 
@@ -102,15 +103,33 @@ cd <原工作区目录> && kimi -S <uuid>
 - B 方式依赖各工具的内部格式，若 resume 失败就退回 A 方式——内容永远在
 - 较早的 kimi 备份可能没有 `__state.json`（此文件是后加的），只有 wire 也能试 resume
 
+## 配置（可选）
+
+在仓库目录新建 `config.json` 可以持久调整行为，定时任务每轮都会读，改完即生效、无需重装：
+
+```json
+{
+  "tools": ["claude", "kimi"],
+  "stale_days": 7
+}
+```
+
+- `tools`：只备份这些工具（数组或 `"claude,kimi"` 逗号串都行）；不写默认全部
+- `stale_days`：无更新多少天后删备份；不写默认 7
+
+优先级：命令行参数 > `config.json` > 默认值。`./install.sh --tools ...` 本质就是帮你写这个文件。
+
 ## 手动运行 / 调试
 
 ```sh
 /usr/bin/python3 session_backup.py --verbose          # 跑一轮：同步 + 清理
 /usr/bin/python3 session_backup.py --dry-run          # 只打印会删什么，不真删
 /usr/bin/python3 session_backup.py --stale-days 0 --dry-run   # 验证「无更新」规则：应列出全部
+/usr/bin/python3 session_backup.py --search "关键词"  # 全文搜索所有 .md 备份（不分大小写）
+/usr/bin/python3 session_backup.py --list-tools       # 列出支持的工具名
 ```
 
-日志：`logs/backup.log`；增量同步状态：`data/state.json`。
+日志：`logs/backup.log`（超过 1MB 自动截断，保留最新部分）；增量同步状态：`data/state.json`。
 
 ## DeepSeek / GLM / 其他模型呢？
 
@@ -134,5 +153,7 @@ DeepSeek、GLM 这类模型通常是通过 API 接进 Claude Code / Codex 里用
 - `session_backup.py` — 全部逻辑，仅依赖 Python 3 标准库（系统 `/usr/bin/python3` 即可）
 - `ai-session-backup` — launchd 启动入口（shell 包装，自定位所在目录），让「登录项与扩展」里显示为 `ai-session-backup` 而不是 `python3`
 - `install.sh` / `uninstall.sh` — 安装 / 移除 launchd 定时任务（每 15 分钟，`RunAtLoad`）
+- `package.sh` — 生成分享用的 `ai-session-backup.zip`（排除 data/、logs/、config.json 等本机内容）
+- `config.json` — 可选本机配置（见「配置」，已 gitignore，不打进 zip）
 - `data/` — 备份输出（运行时生成，已 gitignore，含私人对话内容，不要提交）
 - `logs/` — launchd 输出日志（运行时生成，已 gitignore）

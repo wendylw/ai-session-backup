@@ -9,7 +9,7 @@ OUT="$DIR/ai-session-backup.zip"
 
 rm -f "$OUT"
 cd "$DIR/.." && zip -rq "$OUT" "$BASE" \
-    -x "$BASE/data/*" "$BASE/logs/*" "$BASE/.git/*" \
+    -x "$BASE/data/*" "$BASE/logs/*" "$BASE/.git/*" "$BASE/config.json" \
        "$BASE/.DS_Store" "$BASE/__pycache__/*" "$BASE/ai-session-backup.zip"
 
 echo "built: $OUT"
