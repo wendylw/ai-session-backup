@@ -1,7 +1,7 @@
 # ai-session-backup
 
-每 15 分钟备份本机 AI CLI 的会话输入输出历史（当前支持 **Claude Code / Codex / Gemini CLI / Kimi Code**），
-每个会话一份备份（原始记录 + 可读 `.md`），用于 Warp / VSCode 崩溃后找回各窗口的对话记录。
+每 15 分钟备份本机 AI CLI 的会话历史，默认备份 **Claude Code、Codex CLI 和 Kimi Code**。
+备份包含 gzip 压缩的原始记录和可直接阅读的 `.md`，用于 Warp 或 VS Code 崩溃后找回对话。
 
 ## 原理
 
@@ -11,12 +11,16 @@
 
 | 工具 | 源 | 备份位置 |
 |---|---|---|
-| Claude Code | `~/.claude/projects/**/*.jsonl` | `data/claude/<项目>/<会话>.jsonl` + `.md` |
-| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | `data/codex/<rollout>.jsonl` + `.md` |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | `data/gemini/<项目>/<session>.json` + `.md` |
-| Kimi Code | `~/.kimi-code/sessions/*/session_*/agents/*/wire.jsonl` | `data/kimi/<工作区>/<会话>__<agent>.jsonl` + `.md` |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | `data/claude/<项目>/<会话>.jsonl.gz` + `.md` |
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | `data/codex/<rollout>.jsonl.gz` + `.md` |
+| Gemini CLI（手动启用） | `~/.gemini/tmp/*/chats/session-*.json` | `data/gemini/<项目>/<session>.json.gz` + `.md` |
+| Kimi Code | `~/.kimi-code/sessions/*/session_*/agents/*/wire.jsonl` | `data/kimi/<工作区>/<会话>__<agent>.jsonl.gz` + `.md` |
 
-## 清理规则（每轮同步后执行）
+原始记录使用 gzip 无损压缩，Markdown 可直接打开或用 `--search` 搜索。
+下一次正常同步会迁移已启用工具仍在保留范围内的旧备份，并在校验压缩内容后删除旧副本。
+`--dry-run` 同样会同步，但保留迁移前的旧副本。
+
+## 清理规则（每轮同步时执行）
 
 - 源会话文件 **7 天无更新**（mtime，可用 `--stale-days` 调整）→ 删除备份
 - 会话所属 **worktree / 项目目录已不存在** → 删除备份
@@ -40,7 +44,7 @@ git clone <本仓库地址> && cd ai-session-backup
 
 `install.sh` 会在 `~/Library/LaunchAgents/` 生成 plist（路径按 clone 位置自动填写）、
 注册 launchd 任务并立即跑一轮。之后每 15 分钟自动备份，开机自启。
-重复执行 `install.sh` 是安全的（幂等）。
+定时任务直接运行安装目录里的 `ai-session-backup`。在原目录升级脚本后，下一轮会自动使用新版本。
 
 只备份部分工具（可选名字：`claude` / `codex` / `gemini` / `kimi`，可用 `--list-tools` 查看）：
 
@@ -50,7 +54,7 @@ git clone <本仓库地址> && cd ai-session-backup
 
 这本质是把名单写进 `config.json`（见「配置」），之后直接改那个文件即可，不用重装。
 手动跑一轮时同样可以加 `--tools claude,kimi`。
-注意：被取消选择的工具，其已有备份会原样保留（不再更新、不再被清理），重新选择后恢复正常。
+已有 Gemini 备份仍可搜索和还原。默认任务跳过 Gemini 的同步和清理。以前若在 `config.json` 的 `tools` 中明确启用了 `gemini`，可从名单中移除它来停用。
 
 要求：macOS + 系统自带 `/usr/bin/python3`，无任何第三方依赖。
 
@@ -64,24 +68,26 @@ git clone <本仓库地址> && cd ai-session-backup
 
 先判断是否真的需要动备份：Warp / VSCode 崩溃**不会**丢源文件，这些工具自己就能续聊
 （`claude -c` / `codex resume` / `gemini --resume` / `kimi -c`，在原项目目录下执行）。
-只有源文件本身没了（误删、工具自动清理、磁盘问题）才需要下面的恢复。
+如果源文件本身没了，且 `data/` 中仍有备份，可按下面的方式恢复。下一轮自动清理可能会删除已丢失源文件的备份，请尽快操作。
 
-### A. 只想找回内容（最常用，百分百可靠）
+### A. 阅读和搜索历史
 
-打开 `data/` 下对应会话的 `.md`（可读版）或原始文件（完整版）即可。
-更快的做法：直接在新会话里让 AI 读备份文件，比如说——
+打开 `data/` 下对应会话的 `.md` 查看摘要。找不到文件时，从安装目录运行 `./ai-session-backup --search "关键词"`。
+需要完整原文时，可以直接查看压缩文件的内容。
 
-> 读一下 `<本仓库目录>/data/kimi/wd_xxx/session_xxx__main.md`，这是我们之前的对话记录，接着做。
+```sh
+gzip -dc "data/kimi/wd_xxx/session_xxx__main.jsonl.gz" | less
+```
 
 ### B. 想让工具原生 resume 那个会话（一条命令）
 
 ```sh
-/usr/bin/python3 session_backup.py --restore data/kimi/wd_xxx/session_xxx__main.md
+./ai-session-backup --restore data/kimi/wd_xxx/session_xxx__main.md
 ```
 
-`--restore` 自动完成「拷回原位置」：
+`--restore` 会自动解压 gzip 备份并把原始记录放回原位置。
 
-- 参数可以是备份路径（绝对、相对仓库、相对 `data/` 都行；给 `.md` 会自动找原始文件），
+- 参数可以是备份路径（支持 `.gz`、旧的未压缩备份和 `.md`，可用绝对路径、相对仓库或相对 `data/` 的路径），
   也可以只是会话 id 的一段（如 `--restore a42f64ac`；唯一匹配即可，多个匹配会列出来让你缩小范围）
 - 一次拷回该会话的**全部**相关文件（kimi 的 wire + state + 各 agent、claude 的 subagents 目录等）
 - 源位置已存在文件时**不会覆盖**（说明会话还在，直接 resume 即可）
@@ -100,7 +106,7 @@ git clone <本仓库地址> && cd ai-session-backup
 注意：
 
 - 备份在会话停止更新 **7 天后会被自动清理**，要恢复得在这之前
-- 恢复依赖各工具的内部格式，若 resume 失败就退回 A 方式——内容永远在
+- 如果工具无法 resume，可直接从仍存在的备份中读取原文
 
 ## 配置（可选）
 
@@ -113,7 +119,7 @@ git clone <本仓库地址> && cd ai-session-backup
 }
 ```
 
-- `tools`：只备份这些工具（数组或 `"claude,kimi"` 逗号串都行）；不写默认全部
+- `tools` 可用数组或 `"claude,kimi"` 这样的逗号分隔字符串。省略时使用 `claude,codex,kimi`。
 - `stale_days`：无更新多少天后删备份；不写默认 7
 
 优先级：命令行参数 > `config.json` > 默认值。`./install.sh --tools ...` 本质就是帮你写这个文件。
@@ -121,12 +127,11 @@ git clone <本仓库地址> && cd ai-session-backup
 ## 手动运行 / 调试
 
 ```sh
-/usr/bin/python3 session_backup.py --verbose          # 跑一轮：同步 + 清理
-/usr/bin/python3 session_backup.py --dry-run          # 只打印会删什么，不真删
-/usr/bin/python3 session_backup.py --stale-days 0 --dry-run   # 验证「无更新」规则：应列出全部
-/usr/bin/python3 session_backup.py --search "关键词"  # 全文搜索所有 .md 备份（不分大小写）
-/usr/bin/python3 session_backup.py --list-tools       # 列出支持的工具名
-/usr/bin/python3 session_backup.py --restore <目标>   # 把某个会话的备份拷回原位置，打印 resume 命令
+./ai-session-backup --verbose          # 同步并清理
+./ai-session-backup --dry-run          # 同步并预览清理，保留旧副本
+./ai-session-backup --search "关键词"  # 搜索 Markdown，不区分大小写
+./ai-session-backup --list-tools       # 列出可显式选择的工具
+./ai-session-backup --restore a42f64ac # 按 ID 片段恢复，打印 resume 命令
 ```
 
 日志：`logs/backup.log`（超过 1MB 自动截断，保留最新部分）；增量同步状态：`data/state.json`。

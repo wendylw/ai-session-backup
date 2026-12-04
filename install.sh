@@ -2,9 +2,9 @@
 # install.sh — register ai-session-backup as a launchd agent (macOS),
 # running every 15 minutes. Safe to re-run (idempotent).
 #
-# Usage: ./install.sh [--tools claude,codex,gemini,kimi]
-#   --tools   back up only these tools; saved to config.json (delete that file
-#             or reinstall with the full list to go back to all tools)
+# Usage: ./install.sh [--tools claude,codex,kimi]
+#   --tools   save the selected tools in config.json
+#             Omit the config's tools key to use the default set.
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"

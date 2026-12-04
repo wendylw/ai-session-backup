@@ -2,8 +2,8 @@
 """session-backup: back up local CLI coding-agent session histories.
 
 Each run (intended: every 15 min via launchd):
-  1. collect session files written by Claude Code, Codex CLI, Gemini CLI and Kimi Code
-  2. copy changed ones to data/<tool>/... and render a readable Markdown next to each
+  1. collect Claude Code, Codex CLI and Kimi Code sessions by default
+  2. gzip changed files in data/<tool>/... and render a readable Markdown next to each
   3. delete backups whose source is stale (> N days without update), whose source
      file disappeared, or whose session working directory (worktree/project) no
      longer exists
@@ -13,10 +13,15 @@ closes windows too, and deleting on close would defeat the whole purpose.
 """
 
 import argparse
+import fcntl
+import gzip
+import hashlib
 import json
 import os
 import shutil
+import tempfile
 import time
+import zlib
 from pathlib import Path
 
 HOME = Path.home()
@@ -63,10 +68,15 @@ def _short(s, n=SUMMARY_LEN):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _open_session_text(path):
+    opener = gzip.open if str(path).endswith(".gz") else open
+    return opener(path, "rt", encoding="utf-8", errors="replace")
+
+
 def _iter_json(path):
     """Yield parsed JSON objects from a jsonl file, skipping bad lines."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with _open_session_text(path) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -335,7 +345,8 @@ def _gemini_text(content):
 def render_gemini(src):
     """Gemini session files are one pretty-printed JSON object with a messages array."""
     try:
-        obj = json.loads(Path(src).read_text(encoding="utf-8", errors="replace"))
+        with _open_session_text(src) as f:
+            obj = json.load(f)
     except (OSError, ValueError):
         return []
     chunks = []
@@ -357,6 +368,7 @@ def render_gemini(src):
 
 COLLECTORS = {"claude": collect_claude, "codex": collect_codex, "gemini": collect_gemini, "kimi": collect_kimi}
 RENDERERS = {"claude": render_claude, "codex": render_codex, "gemini": render_gemini, "kimi": render_kimi}
+DEFAULT_TOOLS = ("claude", "codex", "kimi")
 
 
 def render_markdown(tool, src, md_path):
@@ -404,7 +416,33 @@ def _load_config():
     return {}
 
 
-def sync(sources, state, verbose):
+def _compress_backup(source, archive):
+    """Verify the streamed gzip before replacing any existing archive."""
+    original = hashlib.sha256()
+    restored = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        with open(source, "rb") as raw, pending.open("wb") as output:
+            with gzip.GzipFile(filename="", fileobj=output, mode="wb",
+                               compresslevel=1, mtime=0) as compressed:
+                for chunk in iter(lambda: raw.read(1024 * 1024), b""):
+                    original.update(chunk)
+                    compressed.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        with gzip.open(pending, "rb") as compressed:
+            for chunk in iter(lambda: compressed.read(1024 * 1024), b""):
+                restored.update(chunk)
+        if original.digest() != restored.digest():
+            raise OSError("gzip verification failed")
+        shutil.copystat(source, pending)
+        pending.replace(archive)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def sync(sources, state, verbose, dry_run=False):
     synced = skipped = 0
     for s in sources:
         src = s["src"]
@@ -413,18 +451,28 @@ def sync(sources, state, verbose):
         except OSError:
             continue
         prev = state.get(src)
-        if prev and prev.get("mtime") == st.st_mtime and prev.get("size") == st.st_size \
-                and os.path.exists(prev.get("dest", "")):
+        dest = s["dest"]
+        legacy = Path(dest)
+        archive = Path(dest + ".gz")
+        unchanged = (prev and prev.get("mtime") == st.st_mtime
+                     and prev.get("size") == st.st_size and prev.get("dest") == dest)
+        has_legacy = legacy.is_file()
+        has_archive = archive.is_file()
+        md = Path(_md_path(dest))
+        if unchanged and has_archive and (dry_run or not has_legacy) \
+                and (not s.get("render", True) or md.is_file()):
             skipped += 1
             if s["cwd"] and not prev.get("cwd"):
                 prev["cwd"] = s["cwd"]
             continue
-        dest = s["dest"]
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.copy2(src, dest)
-        if s.get("render", True):
+        migrate = unchanged and has_legacy and not has_archive
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        _compress_backup(legacy if migrate else src, archive)
+        if has_legacy and not dry_run:
+            legacy.unlink()
+        if s.get("render", True) and (not migrate or not md.is_file()):
             try:
-                render_markdown(s["tool"], dest, _md_path(dest))
+                render_markdown(s["tool"], archive, md)
             except Exception as e:
                 log("render failed for {}: {}".format(dest, e))
         state[src] = {
@@ -443,14 +491,14 @@ def sync(sources, state, verbose):
 # --------------------------------------------------------------- cleanup
 
 def _remove_backup(state, src, dest, reason, dry_run):
-    """Remove one backup (jsonl + md + state entry). Returns 1 if anything existed."""
-    if not (src in state or (dest and os.path.exists(dest))):
+    """Remove the archive, legacy raw file, Markdown and state entry."""
+    paths = (dest + ".gz", dest, _md_path(dest)) if dest else ()
+    if src not in state and not any(os.path.exists(p) for p in paths):
         return 0
     log("{} {} ({})".format("[dry-run] would remove" if dry_run else "remove", dest, reason))
     if not dry_run:
-        for p in (dest, _md_path(dest or "")):
-            if p and os.path.exists(p):
-                os.remove(p)
+        for p in paths:
+            Path(p).unlink(missing_ok=True)
         state.pop(src, None)
     return 1
 
@@ -571,26 +619,54 @@ def _restore_origin(tool, rest, name):
     return None
 
 
+def _raw_path(path):
+    return path.with_suffix("") if path.suffix == ".gz" else path
+
+
+def _find_raw_backup(path):
+    """Accept both the current archive and the legacy path for a raw file."""
+    raw = _raw_path(path)
+    if raw.suffix not in (".jsonl", ".json"):
+        return None
+    archive = Path(str(raw) + ".gz")
+    if archive.is_file():
+        return archive
+    return raw if raw.is_file() else None
+
+
 def _restore_group(picked, tool):
-    """All backup files belonging to the same session as `picked`."""
+    """Logical raw paths for all files in the same session as `picked`."""
     if tool == "kimi":
         prefix = picked.name.partition("__")[0] + "__"
-        return [f for f in sorted(picked.parent.glob(prefix + "*"))
-                if f.suffix in (".jsonl", ".json")]
+        return sorted({_raw_path(f) for f in picked.parent.glob(prefix + "*")
+                       if _raw_path(f).suffix in (".jsonl", ".json") and f.is_file()})
     if tool == "claude":
         rest = picked.relative_to(DATA_DIR / "claude").parts
         if len(rest) > 2:  # picked inside a <slug>/<uuid>/ dir (e.g. a subagent file)
             session_dir = picked.parents[len(rest) - 3]
             main = session_dir.parent / (session_dir.name + ".jsonl")
-            group = [main] if main.is_file() else []
-            return group + sorted(f for f in session_dir.rglob("*.jsonl") if f.is_file())
-        group = [picked]
-        if picked.name.endswith(".jsonl"):
-            sub = picked.parent / picked.name[:-len(".jsonl")]
-            if sub.is_dir():
-                group += sorted(f for f in sub.rglob("*.jsonl") if f.is_file())
-        return group
+        else:
+            main = picked
+            session_dir = picked.with_suffix("")
+        group = [main] if _find_raw_backup(main) else []
+        return group + sorted({_raw_path(f) for f in session_dir.rglob("*")
+                               if _raw_path(f).suffix == ".jsonl" and f.is_file()})
     return [picked]
+
+
+def _restore_file(backup, origin):
+    """Publish a complete file without overwriting a concurrently created origin."""
+    opener = gzip.open if backup.suffix == ".gz" else open
+    origin.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=origin.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        with opener(backup, "rb") as source, pending.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        shutil.copystat(backup, pending)
+        os.link(pending, origin)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def _resume_hint(tool, name, cwd):
@@ -612,26 +688,30 @@ def _resume_hint(tool, name, cwd):
 
 
 def restore_backup(target, state):
-    """Copy a session's backup files back to their origins; print the resume command."""
+    """Restore a session's original files and print the resume command."""
     if not DATA_DIR.is_dir():
         print("no backups yet (data/ does not exist)")
         return 1
-    cand = Path(target).expanduser()
-    if not cand.is_file():
-        alt = DATA_DIR / target
-        cand = alt if alt.is_file() else None
-    if cand is not None and cand.suffix == ".md":
-        stem = cand.with_suffix("")
-        cand = next((stem.with_suffix(e) for e in (".jsonl", ".json")
-                     if stem.with_suffix(e).is_file()), cand)
+    cand = None
+    for path in (Path(target).expanduser(), DATA_DIR / target):
+        if path.suffix == ".md" and path.is_file():
+            stem = path.with_suffix("")
+            cand = _find_raw_backup(Path(str(stem) + ".jsonl"))
+            if cand is None:
+                cand = _find_raw_backup(Path(str(stem) + ".json"))
+        else:
+            cand = _find_raw_backup(path)
+        if cand is not None:
+            break
     if cand is None:
         matches = {}
         for p in DATA_DIR.rglob("*"):
-            if not p.is_file() or p.suffix == ".md":
+            if _raw_path(p).suffix not in (".jsonl", ".json") or not p.is_file():
                 continue
             rel = p.relative_to(DATA_DIR)
-            if target in str(rel):
-                matches.setdefault(_session_key(rel.parts[0], rel.parts[1:]), p)
+            if len(rel.parts) >= 2 and rel.parts[0] in COLLECTORS and target in str(rel):
+                raw_rel = _raw_path(rel)
+                matches.setdefault(_session_key(raw_rel.parts[0], raw_rel.parts[1:]), p)
         if not matches:
             print("no backup matching {!r}".format(target))
             return 1
@@ -641,13 +721,16 @@ def restore_backup(target, state):
                 print("  {}".format(p.relative_to(DATA_DIR)))
             return 1
         cand = next(iter(matches.values()))
-    cand = cand.resolve()
+    cand = _raw_path(cand.resolve())
     try:
         rel = cand.relative_to(DATA_DIR)
     except ValueError:
         print("not a backup under {}: {}".format(DATA_DIR, cand))
         return 1
     tool = rel.parts[0]
+    if tool not in COLLECTORS or len(rel.parts) < (3 if tool in ("claude", "gemini", "kimi") else 2):
+        print("invalid backup path: {}".format(rel))
+        return 1
     restored = kept = 0
     for f in _restore_group(cand, tool):
         frel = f.relative_to(DATA_DIR)
@@ -659,8 +742,18 @@ def restore_backup(target, state):
             print("keep existing origin: {}".format(origin))
             kept += 1
             continue
-        origin.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, origin)
+        try:
+            backup = _find_raw_backup(f)
+            if backup is None:
+                raise FileNotFoundError(f)
+            _restore_file(backup, origin)
+        except FileExistsError:
+            print("keep existing origin: {}".format(origin))
+            kept += 1
+            continue
+        except (OSError, EOFError, zlib.error) as e:
+            print("restore failed for {}: {}".format(frel, e))
+            return 1
         print("restored: {}".format(origin))
         restored += 1
     cwd = next((m.get("cwd") for m in state.values() if m.get("dest") == str(cand)), None)
@@ -676,24 +769,52 @@ def restore_backup(target, state):
 
 # ------------------------------------------------------------------ main
 
+def _run_backup(tools, stale_days, dry_run, verbose):
+    rotate_log()
+    state = _load_state()
+    sources = []
+    for name in COLLECTORS:
+        if name in tools:
+            sources.extend(COLLECTORS[name]())
+    kept, removed = cleanup_stale_sources(sources, state, stale_days, dry_run)
+    removed += cleanup_orphans(state, {s["src"] for s in sources}, set(tools), dry_run)
+    synced, skipped = sync(kept, state, verbose, dry_run)
+    if not dry_run:
+        prune_empty_dirs()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=DATA_DIR,
+                                     delete=False) as temp:
+        pending = Path(temp.name)
+        try:
+            json.dump(state, temp, ensure_ascii=False, indent=1)
+            temp.close()
+            pending.replace(STATE_PATH)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    log("done: {} source(s), {} synced, {} unchanged, {}{}".format(
+        len(sources), synced, skipped, removed,
+        " removed" if not dry_run else " would be removed (dry-run)"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true",
-                    help="sync as usual, but only print what cleanup would delete")
+                    help="sync backups, keep legacy files, and preview retention deletions")
     ap.add_argument("--stale-days", type=float, default=None,
                     help="delete backups whose source has not been updated for this many days "
                          "(default: 7, or stale_days in config.json)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--tools", default=None,
                     help="comma-separated tools to back up, from: {} "
-                         "(default: all, or tools in config.json)".format(",".join(COLLECTORS)))
+                         "(default: {}, or tools in config.json)".format(
+                             ",".join(COLLECTORS), ",".join(DEFAULT_TOOLS)))
     ap.add_argument("--search", metavar="KEYWORD", default=None,
                     help="search all .md backups for KEYWORD (case-insensitive) and exit")
     ap.add_argument("--restore", metavar="TARGET", default=None,
-                    help="copy a backed-up session back to its origin for native resume, then "
-                         "print the resume command. TARGET: backup path (the .md works too), "
-                         "or a unique substring of it")
+                    help="restore original files without overwriting existing files, then "
+                         "print the resume command. TARGET: .gz, legacy raw file, .md, "
+                         "or unique session ID substring")
     ap.add_argument("--list-tools", action="store_true",
                     help="print supported tool names and exit")
     args = ap.parse_args()
@@ -708,7 +829,7 @@ def main():
     if isinstance(tools_arg, str):
         tools_arg = tools_arg.split(",")
     if tools_arg is None:
-        tools = list(COLLECTORS)
+        tools = DEFAULT_TOOLS
     else:
         tools = [str(t).strip() for t in tools_arg if str(t).strip()]
         unknown = [t for t in tools if t not in COLLECTORS]
@@ -719,7 +840,11 @@ def main():
     if args.search is not None:
         raise SystemExit(search_backups(args.search))
     if args.restore is not None:
-        raise SystemExit(restore_backup(args.restore, _load_state()))
+        if not DATA_DIR.is_dir():
+            raise SystemExit(restore_backup(args.restore, {}))
+        with (DATA_DIR / ".sync.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            raise SystemExit(restore_backup(args.restore, _load_state()))
 
     stale_days = args.stale_days if args.stale_days is not None else config.get("stale_days")
     if stale_days is None:
@@ -729,24 +854,10 @@ def main():
     except (TypeError, ValueError):
         ap.error("invalid stale_days: {!r}".format(stale_days))
 
-    rotate_log()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    state = _load_state()
-
-    sources = []
-    for name in COLLECTORS:
-        if name in tools:
-            sources.extend(COLLECTORS[name]())
-    kept, removed = cleanup_stale_sources(sources, state, stale_days, args.dry_run)
-    removed += cleanup_orphans(state, {s["src"] for s in sources}, set(tools), args.dry_run)
-    synced, skipped = sync(kept, state, args.verbose)
-    if not args.dry_run:
-        prune_empty_dirs()
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-
-    log("done: {} source(s), {} synced, {} unchanged, {}{}".format(
-        len(sources), synced, skipped, removed,
-        " removed" if not args.dry_run else " would be removed (dry-run)"))
+    with (DATA_DIR / ".sync.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _run_backup(tools, stale_days, args.dry_run, args.verbose)
 
 
 if __name__ == "__main__":

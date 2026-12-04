@@ -4,8 +4,8 @@
 
 ## 项目是什么
 
-macOS 小工具：每 15 分钟（launchd）把本机 AI CLI（Claude Code / Codex / Gemini CLI / Kimi Code）
-写在磁盘上的会话历史同步到 `data/`，并渲染可读 `.md`；自动清理过期备份。
+macOS 小工具。launchd 每 15 分钟把本机会话同步到 `data/`，保存 gzip 压缩的原始文件和可读 Markdown，并自动清理过期备份。
+默认启用 Claude Code、Codex CLI 和 Kimi Code。Gemini CLI 保留显式选择和旧备份还原的支持。
 定位是「近期会话的崩溃保险」，**不是**长期归档（默认源文件 7 天无更新即删备份）。
 
 ## 结构
@@ -19,9 +19,9 @@ macOS 小工具：每 15 分钟（launchd）把本机 AI CLI（Claude Code / Cod
 
 ## 常用命令
 
-- 跑一轮：`/usr/bin/python3 session_backup.py --verbose`（`--dry-run` 只打印会删什么，同步照常）
-- 搜索备份：`--search "关键词"`；列出工具名：`--list-tools`
-- 恢复会话：`--restore <备份路径或 id 片段>`（拷回原位置，已存在不覆盖，打印 resume 命令）
+- 手动同步用 `./ai-session-backup --verbose`。定时任务也使用同一个入口。
+- 搜索 Markdown 用 `./ai-session-backup --search "关键词"`。读取压缩原文用 `gzip -dc "备份路径.jsonl.gz"`。
+- 用 `./ai-session-backup --restore` 加上 gzip、旧原始文件、Markdown 路径或会话 ID 片段，恢复原始文件并打印 resume 命令。已有原文件会保留。
 - 安装 / 重装：`./install.sh`；打包：`./package.sh`
 - 改代码后验证：先 `--verbose` 跑一轮看 `done:` 行正常，再针对改动点用真实数据专项验证
 
@@ -33,13 +33,14 @@ macOS 小工具：每 15 分钟（launchd）把本机 AI CLI（Claude Code / Cod
 - 有意**不**检测「窗口关闭」——崩溃也会关窗，检测了就失去崩溃保护的意义
 - 配置优先级：命令行参数 > `config.json` > 默认值
 - `logs/backup.log` 由 `rotate_log()` 限制在 1MB 以内（截断保留最新 256KB）
-- `--dry-run` 的语义：同步照常进行、state 照常写入，只有删除是假装——改这里要先读代码确认
+- 迁移旧备份时先完整校验 gzip 内容，再替换压缩备份并移除旧副本。
+- `--dry-run` 会同步 gzip 和更新 state，预览过期清理并保留迁移前的旧副本。
 
 ## 加新工具
 
 1. 一个 `collect_xxx()`：glob 该工具的会话文件，返回 src / dest / cwd（cwd 解析不出给 `None`）
 2. 一个 `render_xxx()`：把会话内容渲染成 Markdown
-3. 在 `COLLECTORS` 和 `RENDERERS` 各注册一行（`--tools` / `--list-tools` 自动包含新工具）
+3. 在 `COLLECTORS` 和 `RENDERERS` 各注册一行（`--tools` / `--list-tools` 自动包含新工具）。需要默认启用时再更新 `DEFAULT_TOOLS`。
 
 **必须拿真实会话文件验证渲染效果**，不要凭格式文档盲写。
 
