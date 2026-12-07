@@ -4,9 +4,8 @@
 Each run (intended: every 15 min via launchd):
   1. collect Claude Code, Codex CLI and Kimi Code sessions by default
   2. gzip changed files in data/<tool>/... and render a readable Markdown next to each
-  3. delete backups whose source is stale (> N days without update), whose source
-     file disappeared, or whose session working directory (worktree/project) no
-     longer exists
+  3. clean up stale backups, missing sources after a 24-hour grace period, and
+     sessions whose working directory (worktree/project) no longer exists
 
 Crash-safety note: we deliberately do NOT detect "window closed" — a crash
 closes windows too, and deleting on close would defeat the whole purpose.
@@ -33,6 +32,8 @@ LOG_PATH = TOOL_DIR / "logs" / "backup.log"
 
 LOG_MAX_BYTES = 1024 * 1024   # rotate backup.log once it grows beyond this
 LOG_KEEP_BYTES = 256 * 1024   # ...keeping only its newest tail
+SECONDS_PER_DAY = 86400
+RECOMPRESS_MIN_BYTES = 10 * 1024 * 1024
 
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CODEX_SESSIONS = HOME / ".codex" / "sessions"
@@ -416,16 +417,17 @@ def _load_config():
     return {}
 
 
-def _compress_backup(source, archive):
+def _compress_backup(source, archive, level=1):
     """Verify the streamed gzip before replacing any existing archive."""
     original = hashlib.sha256()
     restored = hashlib.sha256()
     with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as temp:
         pending = Path(temp.name)
     try:
-        with open(source, "rb") as raw, pending.open("wb") as output:
+        opener = gzip.open if source == archive else open
+        with opener(source, "rb") as raw, pending.open("wb") as output:
             with gzip.GzipFile(filename="", fileobj=output, mode="wb",
-                               compresslevel=1, mtime=0) as compressed:
+                               compresslevel=level, mtime=0) as compressed:
                 for chunk in iter(lambda: raw.read(1024 * 1024), b""):
                     original.update(chunk)
                     compressed.write(chunk)
@@ -436,14 +438,18 @@ def _compress_backup(source, archive):
                 restored.update(chunk)
         if original.digest() != restored.digest():
             raise OSError("gzip verification failed")
+        if source == archive and pending.stat().st_size >= archive.stat().st_size:
+            return False
         shutil.copystat(source, pending)
         pending.replace(archive)
+        return True
     finally:
         pending.unlink(missing_ok=True)
 
 
 def sync(sources, state, verbose, dry_run=False):
     synced = skipped = 0
+    cold_before = time.time() - SECONDS_PER_DAY
     for s in sources:
         src = s["src"]
         try:
@@ -461,9 +467,22 @@ def sync(sources, state, verbose, dry_run=False):
         md = Path(_md_path(dest))
         if unchanged and has_archive and (dry_run or not has_legacy) \
                 and (not s.get("render", True) or md.is_file()):
-            skipped += 1
             if s["cwd"] and not prev.get("cwd"):
                 prev["cwd"] = s["cwd"]
+            if (st.st_mtime <= cold_before and not prev.get("recompression_checked")
+                    and archive.stat().st_size >= RECOMPRESS_MIN_BYTES):
+                try:
+                    replaced = _compress_backup(archive, archive, level=6)
+                except (OSError, EOFError, zlib.error) as e:
+                    log("recompression failed for {}: {}".format(dest, e))
+                else:
+                    prev["recompression_checked"] = True
+                    if replaced:
+                        synced += 1
+                        if verbose:
+                            log("recompressed {}: {}".format(s["tool"], src))
+                        continue
+            skipped += 1
             continue
         migrate = unchanged and has_legacy and not has_archive
         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -503,6 +522,17 @@ def _remove_backup(state, src, dest, reason, dry_run):
     return 1
 
 
+def _cleanup_missing_source(state, src, now, dry_run):
+    """Start the grace period on the first confirmed absence."""
+    meta = state.get(src)
+    if meta is None:
+        return 0
+    since = meta.setdefault("missing_since", now)
+    if now - since < SECONDS_PER_DAY:
+        return 0
+    return _remove_backup(state, src, meta.get("dest"), "source missing for 24h", dry_run)
+
+
 def cleanup_stale_sources(sources, state, stale_days, dry_run):
     """Drop sources matching the deletion rules. Runs BEFORE sync so stale or
     orphaned sessions are not wastefully re-copied on every run.
@@ -514,14 +544,20 @@ def cleanup_stale_sources(sources, state, stale_days, dry_run):
     kept = []
     removed = 0
     for s in sources:
+        src = s["src"]
         reason = None
         try:
-            st = os.stat(s["src"])
-            age_days = (now - st.st_mtime) / 86400.0
-            if age_days > stale_days:
-                reason = "stale: no update for {:.1f}d (> {}d)".format(age_days, stale_days)
+            st = os.stat(src)
+        except (FileNotFoundError, NotADirectoryError):
+            removed += _cleanup_missing_source(state, src, now, dry_run)
+            continue
         except OSError:
-            reason = "source file unreadable"
+            continue
+        if src in state:
+            state[src].pop("missing_since", None)
+        age_days = (now - st.st_mtime) / SECONDS_PER_DAY
+        if age_days > stale_days:
+            reason = "stale: no update for {:.1f}d (> {}d)".format(age_days, stale_days)
         if reason is None:
             cwd = s.get("cwd")
             if cwd and not os.path.exists(cwd):
@@ -534,15 +570,23 @@ def cleanup_stale_sources(sources, state, stale_days, dry_run):
 
 
 def cleanup_orphans(state, seen_srcs, enabled_tools, dry_run):
-    """Backups whose source file no longer exists at the origin.
-    Backups of tools not in `enabled_tools` are left untouched."""
+    """Check unlisted sources directly before treating their backups as orphans."""
+    now = time.time()
     removed = 0
     for src in list(state):
         meta = state[src]
         if meta.get("tool") not in enabled_tools:
             continue
-        if src not in seen_srcs:
-            removed += _remove_backup(state, src, meta.get("dest"), "source file gone", dry_run)
+        if src in seen_srcs:
+            continue
+        try:
+            os.stat(src)
+        except (FileNotFoundError, NotADirectoryError):
+            removed += _cleanup_missing_source(state, src, now, dry_run)
+        except OSError:
+            continue
+        else:
+            meta.pop("missing_since", None)
     return removed
 
 
